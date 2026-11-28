@@ -108,7 +108,7 @@ __plugin_id__ = "github.orge-8.music-request"
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_CONFIG_VERSION = "1.8.0"
+SUPPORTED_CONFIG_VERSION = "1.8.1"
 
 #: 歌词曲库插件 ID —— 本插件向它查询「某首 V家曲的原曲 B站标识」。
 #: 通过跨插件只读 API `get_song_bilibili` 调用（能力 `api.call`）。
@@ -2527,6 +2527,12 @@ class MusicRequestPlugin(MaiBotPlugin):
                 required=False,
             ),
         ],
+        # MaiSaka 1.4.x 的 Planner 只把 visibility=visible 的工具写进请求的
+        # tools 数组（reasoning_engine._build_action_tool_definitions）；插件工具
+        # 默认 deferred，只经 tool_search 以**上下文文本**形式出现，模型手里没有
+        # 可调用的 function，于是反复 tool_search 却始终不调用。
+        # 2026-11-28 真机实锤：连续 11 轮空转后由 reply 编造「这次是真放上了」。
+        visibility="visible",
     )
     async def search_and_play_music(
         self, query: str = "", send_as: str = "", platform: str = "", **kwargs: Any

@@ -14,6 +14,42 @@
 
 ---
 
+## [1.8.1] - 2026-11-28
+
+### 修复（工具对 Planner 不可调用，LLM 点歌永久空转）
+
+- **`search_and_play_music` 声明 `visibility="visible"`**。MaiSaka 1.4.x 的
+  Planner 在 `reasoning_engine._build_action_tool_definitions` 中只把
+  `visibility == "visible"` 的工具序列化进请求的 `tools` 数组；插件工具默认
+  落 `deferred`（`plugin_runtime/component_query._get_tool_visibility`），
+  只经 `tool_search` 以**上下文文本**形式追加，请求里没有对应 function，
+  模型无法发起合法 `tool_call`，只能反复 `tool_search` 或退回 `reply`。
+  真机实锤（2026-11-28 14:41~14:57 同一会话）：连续 11 轮
+  `工具=tool_search`、每轮 `status=loaded`、`newly_discovered` 首轮非空后
+  恒空，全程 0 次实际调用；单轮空转约 12s（Planner 2~3s +
+  visual_refresh 10s），上下文由 30 条涨至 81 条、单请求 12.6k→32.3k tokens。
+- **连带症状：回复层编造成功**。`reply` 侧拿不到工具结果，仍按完成态生成
+  「这次是真放上了」「行，这次我盯着后台放」；模型自身思考里写着「工具我
+  实际无法调用？作为角色可以表示推荐」。工具真正可调用后该路径自然消失，
+  但「无工具结果不得宣称完成」属 Reply 层约束，插件侧管不到，本版未处理。
+- 仅提升 `search_and_play_music`；`play_local_music` 保持 `deferred`。
+- **`host_application.max_version` 放宽至 `1.4.99`**：本插件未使用任何在 1.4.6~1.4.8
+  之间变更的宿主接口，且本次修复已在真机 1.4.8 上验证通过；原 `1.4.5` 会让每个 1.4.6+
+  实例在启动日志里被提示「以兼容模式加载」，属无谓噪音。
+- 代价：该工具定义随每次 Planner 请求发送（约 700~900 tokens，估算），
+  换取稳定前缀与更可预期的缓存命中。未压缩 description（单变量验证优先）。
+
+### 待办（本版未修）
+
+- `cv_lyric_context._probe_play_tool` 用 `ctx.api.list` 判定「点歌工具不在线」，
+  与本插件的工具可调用性不是同一回事：故障期间它每 5 分钟报一次「不在线」，
+  而 `tool_search` 每轮都能返回完整定义。疑似误报，本版改完后若仍复现需单查。
+- 桌面 `_manifest.json` 与线上部署副本内容不同却共用 `1.8.0`：描述文本长短
+  与 `host_application.max_version`（桌面 1.4.5 / 线上 1.4.4）均不一致。
+  本版已 bump 至 1.8.1，但**同步到线上时仍需人工确认以哪份描述为准**。
+
+---
+
 ## [1.8.0] - 2026-11-14
 
 ### 新增（点歌联动加固，与 cv_lyric_context v2.19.0 配套）
