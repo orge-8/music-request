@@ -518,9 +518,9 @@ class BilibiliClient:
         if buvid3:
             cookies.set("buvid3", buvid3, domain=".bilibili.com", path="/")
         self._spi_done = self._buvid3_configured
+        # trust_env=False：钉死直连，不读 HTTP_PROXY/HTTPS_PROXY 环境代理
         self._client = httpx.AsyncClient(
-            headers=_BILI_HEADERS, cookies=cookies, timeout=REQUEST_TIMEOUT,
-            transport=transport,
+            headers=_BILI_HEADERS, cookies=cookies, timeout=REQUEST_TIMEOUT, transport=transport, trust_env=False,
         )
         self._wbi_keys: tuple[str, str] | None = None
         self._wbi_fetched_at = 0.0

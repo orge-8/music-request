@@ -396,14 +396,16 @@ class MusicSearchClient:
 
         # 搜索与取播放地址必须共用同一个客户端：网易云首次 eapi 请求
         # 依赖搜索响应下发的 NMTID cookie，拆成两个会话会拿不到音频。
+        # trust_env=False：钉死直连，避免系统代理把国内平台请求带出境外（TLS 断开/加密响应）
         self._netease = httpx.AsyncClient(
-            headers=_NETEASE_WEB_HEADERS, cookies=netease_cookies,
+            headers=_NETEASE_WEB_HEADERS, cookies=netease_cookies, trust_env=False,
             timeout=REQUEST_TIMEOUT, follow_redirects=True,
         )
         self._qq = httpx.AsyncClient(
-            headers=_QQ_HEADERS, cookies=qq_cookies, timeout=REQUEST_TIMEOUT,
+            headers=_QQ_HEADERS, cookies=qq_cookies, timeout=REQUEST_TIMEOUT, trust_env=False,
         )
         self._napcat: httpx.AsyncClient | None = None
+        self.last_upload_unconfirmed = False
         if napcat_url:
             # 归一化兜底：补协议头、去路径尾斜杠（见 normalize_napcat_url 的注释，
             # 不要改回 rstrip("/")，它会把 "http://" 吃成 "http:"）
@@ -415,9 +417,8 @@ class MusicSearchClient:
                 if napcat_token:
                     headers["Authorization"] = f"Bearer {napcat_token}"
                 self._napcat = httpx.AsyncClient(
-                    base_url=url, headers=headers,
-                    # 通用超时给非上传动作；上传动作在调用点单独放宽（见 napcat_upload_file）
-                    timeout=REQUEST_TIMEOUT,
+                    base_url=url, headers=headers, trust_env=False,
+                    timeout=REQUEST_TIMEOUT,  # 非上传通用超时；上传在调用点放宽
                 )
                 # 单独放宽上传超时：httpx.AsyncClient 的 per-request timeout 在 AsyncClient 上
                 # 以请求级参数为准，这里存一份供 napcat_upload_file 使用
@@ -1174,13 +1175,13 @@ class MusicSearchClient:
             name: 对方看到的文件名；留空取路径里的文件名。
             group_id: 目标群号（与 `user_id` 二选一）。
             user_id: 目标 QQ 号。
-            timeout_seconds: 本次上传的超时覆盖；None 用默认 120s。
-                LLM 工具路径必须传更短的值——Host 的 invoke_tool RPC 预算只有
-                60s，内层超时超过它，工具结果永远送不回模型（真机实锤 2026-09-26）。
+            timeout_seconds: 本次上传的超时覆盖（秒）；None 用默认上传超时。
 
         Returns:
-            `(是否成功, NapCat 响应)`。未配置 NapCat、缺目标、请求失败均返回 False。
+            `(是否成功, 响应)`；超时/传输层异常返回 `(False, {"delivery_unconfirmed": True})`，
+            表示投递状态不明，调用方不得换源或降级补发。
         """
+        self.last_upload_unconfirmed = False
         if self._napcat is None or not file_path:
             return False, {}
 
@@ -1223,11 +1224,13 @@ class MusicSearchClient:
             resp.raise_for_status()
             data = resp.json()
         except Exception as exc:
+            unconfirmed = isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
+            self.last_upload_unconfirmed = unconfirmed
             logger.warning(
-                "NapCat 上传文件失败: path=%s error=%s（超时 %ss，大文件/慢盘可能仍不够）",
-                path, type(exc).__name__, used_timeout,
+                "NapCat 上传失败: path=%s error=%s timeout=%ss 投递未确认=%s",
+                path, type(exc).__name__, used_timeout, unconfirmed,
             )
-            return False, {}
+            return False, ({"delivery_unconfirmed": True} if unconfirmed else {})
         if not isinstance(data, dict):
             logger.warning("NapCat 上传文件响应异常: path=%s", path)
             return False, {}

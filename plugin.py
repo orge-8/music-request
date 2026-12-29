@@ -47,6 +47,12 @@ from maibot_sdk.types import (
 
 try:  # 包式加载优先（Runner 主路径）：模块挂到 <插件名>.* 命名空间，避免跨插件重名
     from .audio_cache import AudioCacheError, MusicAudioCache, write_cache_probe
+    from .mr_send_guard import (
+        AUTO_PARSE_HOOK_TIMEOUT_MS, delivery_unconfirmed_seen, is_unconfirmed_outcome,
+        mark_delivery_unconfirmed, napcat_upload_guarded, remaining_auto_parse_seconds,
+        run_auto_parse_budget, send_side_effect_guard, unconfirmed_notice,
+        unconfirmed_tool_reply, upload_is_unconfirmed,
+    )
     from .local_library import (
         PLATFORM_LOCAL,
         LocalSongLibrary,
@@ -76,6 +82,12 @@ try:  # 包式加载优先（Runner 主路径）：模块挂到 <插件名>.* �
     )
 except ImportError:  # 平铺兜底：脚本直跑 / 本地测试 / 旧式加载
     from audio_cache import AudioCacheError, MusicAudioCache, write_cache_probe
+    from mr_send_guard import (
+        AUTO_PARSE_HOOK_TIMEOUT_MS, delivery_unconfirmed_seen, is_unconfirmed_outcome,
+        mark_delivery_unconfirmed, napcat_upload_guarded, remaining_auto_parse_seconds,
+        run_auto_parse_budget, send_side_effect_guard, unconfirmed_notice,
+        unconfirmed_tool_reply, upload_is_unconfirmed,
+    )
     from local_library import (
         PLATFORM_LOCAL,
         LocalSongLibrary,
@@ -108,7 +120,7 @@ __plugin_id__ = "github.orge-8.music-request"
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_CONFIG_VERSION = "1.8.1"
+SUPPORTED_CONFIG_VERSION = "1.9.0"
 
 #: 歌词曲库插件 ID —— 本插件向它查询「某首 V家曲的原曲 B站标识」。
 #: 通过跨插件只读 API `get_song_bilibili` 调用（能力 `api.call`）。
@@ -903,15 +915,15 @@ class MusicRequestPlugin(MaiBotPlugin):
             self._local_upload_inflight.add(path_key)
             try:
                 file_name = f"{display}{path.suffix}"
-                try:
-                    ok, _data = await api.napcat_upload_file(
-                        napcat_path, name=file_name, timeout_seconds=upload_timeout_seconds, **target
-                    )
-                except Exception:
-                    self.ctx.logger.exception("NapCat 上传本地歌曲异常: %s", napcat_path)
-                    ok = False
+                ok, _data = await napcat_upload_guarded(
+                    api, napcat_path, logger=self.ctx.logger,
+                    name=file_name, timeout_seconds=upload_timeout_seconds, **target,
+                )
             finally:
                 self._local_upload_inflight.discard(path_key)
+            if not ok and upload_is_unconfirmed(api, _data):
+                mark_delivery_unconfirmed(outcome)
+                return False
             if ok:
                 self.ctx.logger.info("本地歌曲已作为文件发送: %s（%s）", file_name, napcat_path)
                 if outcome is not None:
@@ -995,14 +1007,15 @@ class MusicRequestPlugin(MaiBotPlugin):
         return normalized == configured
 
     def _resolve_platform(self, platform: str = "") -> str:
-        """把各种平台写法归一成 `163` / `qq` / `bili`。"""
+        """把各种平台写法归一成 `163` / `qq` / `bili`。
+
+        别名只认 `_PLATFORM_ALIASES` 一处出处：这里查表，查不到才落默认平台。
+        （此前本方法内联复制了一份同样的别名表，往字典里补新写法时不会生效。）
+        """
         value = (platform or "").strip().lower()
-        if value in (PLATFORM_NETEASE, "网易", "网易云", "网易云音乐", "netease"):
-            return PLATFORM_NETEASE
-        if value in (PLATFORM_QQ, "qq音乐", "qqmusic"):
-            return PLATFORM_QQ
-        if value in (PLATFORM_BILI, "bilibili", "b站", "哔哩哔哩"):
-            return PLATFORM_BILI
+        mapped = _PLATFORM_ALIASES.get(value)
+        if mapped:
+            return mapped
         default = str(self.config.music.default_platform).strip().lower()
         return default if default in (PLATFORM_NETEASE, PLATFORM_QQ) else PLATFORM_NETEASE
 
@@ -1751,8 +1764,8 @@ class MusicRequestPlugin(MaiBotPlugin):
                     await self._warn_map_once(stream_id, silent=silent)
                 display = song.display().strip() or path.stem
                 file_name = f"{display}{path.suffix}"
-                ok, _data = await api.napcat_upload_file(
-                    napcat_path, name=file_name, **target,
+                ok, _data = await napcat_upload_guarded(
+                    api, napcat_path, logger=self.ctx.logger, name=file_name, **target,
                     timeout_seconds=upload_timeout_seconds,
                 )
             finally:
@@ -1760,6 +1773,10 @@ class MusicRequestPlugin(MaiBotPlugin):
         finally:
             guard.release()
 
+        if not ok and upload_is_unconfirmed(api, _data):
+            mark_delivery_unconfirmed(outcome)
+            self.ctx.logger.warning("文件投递状态未确认，停止换源与降级补发: %s", song.display())
+            return False
         if ok:
             self.ctx.logger.info("已作为文件发送: %s（%s）", file_name, napcat_path)
             if outcome is not None:
@@ -1773,6 +1790,7 @@ class MusicRequestPlugin(MaiBotPlugin):
             outcome=outcome, degrade=degrade,
         )
 
+    @send_side_effect_guard
     async def _send_song(
         self, song: SongInfo, stream_id: str, *, silent: bool = False, mode: str = "",
         outcome: Dict[str, str] | None = None,
@@ -1884,6 +1902,10 @@ class MusicRequestPlugin(MaiBotPlugin):
         if len(results) == 1 or self.config.music.auto_select_first:
             song = results[0]
             sent = await self._send_song(song, stream_id)
+            if not sent and delivery_unconfirmed_seen():
+                notice = unconfirmed_notice(song.display())
+                await self.ctx.send.text(notice, stream_id)
+                return False, notice
             return sent, f"已发送: {song.display()}" if sent else f"发送失败: {song.display()}"
 
         self._remember_pending(stream_id, results, resolved)
@@ -2128,6 +2150,10 @@ class MusicRequestPlugin(MaiBotPlugin):
 
         song = results[index - 1]
         sent = await self._send_song(song, stream_id)
+        if not sent and delivery_unconfirmed_seen():
+            notice = unconfirmed_notice(song.display())
+            await self.ctx.send.text(notice, stream_id)
+            return False, notice, 2
         return sent, f"已选择: {song.display()}", 2
 
     @Command(
@@ -2401,6 +2427,10 @@ class MusicRequestPlugin(MaiBotPlugin):
         if len(songs) == 1 or self.config.music.auto_select_first:
             song = songs[0]
             sent = await self._send_song(song, stream_id)
+            if not sent and delivery_unconfirmed_seen():
+                notice = unconfirmed_notice(song.display())
+                await self.ctx.send.text(notice, stream_id)
+                return False, notice, 2
             return sent, f"已发送本地歌曲: {song.display()}" if sent else f"发送失败: {song.display()}", 2
 
         self._remember_pending(stream_id, songs, PLATFORM_LOCAL)
@@ -2482,7 +2512,8 @@ class MusicRequestPlugin(MaiBotPlugin):
             "时才填 platform。"
             "若启用了本地歌曲库，本工具会优先在本地库里找（返回文本带「来自本地歌曲库」标记），"
             "没命中再搜音乐平台。\n"
-            "本工具已内置换源与重试；若返回播放失败，不要重复调用，直接告诉用户即可。\n\n"
+            "本工具已内置换源与重试；若返回播放失败，不要重复调用，直接告诉用户即可。"
+            "若返回文件投递状态未确认，请先让用户核对聊天记录，不要重发或换平台重发。\n\n"
             # SDK 2.22+ 的 normalize_tool_description 在 description 非空时会
             # **丢弃** detailed_description（2.23.0 实测同行为）——参数指导
             # （含「可点播查询」联动提示）必须并进 description 才能存活。
@@ -2533,6 +2564,8 @@ class MusicRequestPlugin(MaiBotPlugin):
         # 可调用的 function，于是反复 tool_search 却始终不调用。
         # 2026-11-28 真机实锤：连续 11 轮空转后由 reply 编造「这次是真放上了」。
         visibility="visible",
+        # 多平台换源 + 音频下载上传可能超过宿主默认 60s RPC 预算；显式声明 180s。
+        timeout_ms=180_000,
     )
     async def search_and_play_music(
         self, query: str = "", send_as: str = "", platform: str = "", **kwargs: Any
@@ -2614,6 +2647,8 @@ class MusicRequestPlugin(MaiBotPlugin):
                             "content": f"已发送文件: {local_song.display()}（来自本地歌曲库）"
                         }
                     return {"content": f"已播放: {local_song.display()}（来自本地歌曲库）"}
+                if is_unconfirmed_outcome(local_outcome):
+                    return unconfirmed_tool_reply(local_song.display())
                 self.ctx.logger.warning(
                     "本地库命中但发送失败，转平台搜索: %s（原因=%s）",
                     tracks[0].name, local_outcome.get("reason", "未知"),
@@ -2661,6 +2696,8 @@ class MusicRequestPlugin(MaiBotPlugin):
                         "工具点歌命中 VCPedia 原曲并发送: %s", pinned.display()
                     )
                     return {"content": self._describe_outcome(pinned, mode, pinned_outcome)}
+                if is_unconfirmed_outcome(pinned_outcome):
+                    return unconfirmed_tool_reply(pinned.display())
                 # 取流/下载失败不能断死路：继续走平台链兜底
                 self.ctx.logger.warning(
                     "VCPedia 原曲发送失败，回退平台链: %s（%s）",
@@ -2698,6 +2735,8 @@ class MusicRequestPlugin(MaiBotPlugin):
                 outcome: Dict[str, str] = {}
                 if await self._send_song(song, stream_id, silent=True, mode=mode, outcome=outcome):
                     return {"content": self._describe_outcome(song, mode, outcome)}
+                if is_unconfirmed_outcome(outcome):
+                    return unconfirmed_tool_reply(song.display())
             # 搜到了但一首都没发出去：必须记进明细。此前只记「搜索抛异常」，
             # 于是真机日志里只剩 qq 一条错误（2026-10-22 21:48），
             # 163 与 B站 明明也参与了却完全不可见，排查只能靠猜。
@@ -2796,39 +2835,27 @@ class MusicRequestPlugin(MaiBotPlugin):
             if kind == "file":
                 return {"content": f"已发送文件: {song.display()}（来自本地歌曲库）"}
             return {"content": f"已播放本地歌曲: {song.display()}"}
+        if is_unconfirmed_outcome(outcome):
+            return unconfirmed_tool_reply(song.display())
         reason = outcome.get("reason") or "发送失败"
         return {
             "content": f"本地歌曲「{song.display()}」发送失败（{reason}）。"
             "不要重复调用本工具，直接告知用户即可。"
         }
 
-    # ---------- @HookHandler ----------
+    async def _hook_send_result(self, sent: bool, stream_id: str, label: str) -> Dict[str, Any]:
+        """入站解析的发送收尾：已发拦截；投递未确认提示一次并拦截；其余未发送放行。"""
+        if sent:
+            return {"action": "abort"}
+        if delivery_unconfirmed_seen():
+            await self.ctx.send.text(unconfirmed_notice(label), stream_id)
+            return {"action": "abort"}
+        return {"action": "continue"}
 
-    @HookHandler(
-        "chat.receive.after_process",
-        name="parse_music_link",
-        description="解析入站消息里的音乐链接与分享卡片并发送",
-        mode=HookMode.BLOCKING,
-        order=HookOrder.NORMAL,
-        timeout_ms=20000,
-        # 解析类钩子出错不应阻断聊天主流程
-        error_policy=ErrorPolicy.SKIP,
-    )
-    async def parse_music_link(self, message: Any = None, **kwargs: Any) -> Dict[str, Any]:
-        """入站解析：命中音乐链接/卡片则发送并拦下这条消息。"""
-        target = message if isinstance(message, dict) else kwargs.get("message")
-        if not isinstance(target, dict):
-            return {"action": "continue"}
-
-        stream_id = str(target.get("session_id") or target.get("stream_id") or "")
-        text = self._extract_text({"message": target})
-        if not stream_id or not text:
-            return {"action": "continue"}
-
-        self._remember_qq_target(stream_id, target)
-        # 登记原话：工具调用载荷里没有用户消息，参数可信度校验要靠这份缓存
-        self._inbound_text.remember(stream_id, text)
-
+    async def _parse_music_link_inner(
+        self, target: Dict[str, Any], stream_id: str, text: str
+    ) -> Dict[str, Any]:
+        """在 run_auto_parse_budget 内执行实际的卡片与链接解析。"""
         # ── 1. 分享卡片 ──
         if self.config.music.auto_parse_card:
             card = parse_music_card_text(text)
@@ -2842,7 +2869,7 @@ class MusicRequestPlugin(MaiBotPlugin):
                     self.ctx.logger.info(
                         "已解析音乐卡片: %s → %s %s", card.query, ref.platform, ref.song_id
                     )
-                    return {"action": "abort" if sent else "continue"}
+                    return await self._hook_send_result(sent, stream_id, card.query)
 
                 # 精确解析失败：正文里有音乐链接就交给第 2 步，否则按歌名搜索
                 has_link = any(parse_music_url(url) is not None for url in extract_urls(text))
@@ -2862,7 +2889,7 @@ class MusicRequestPlugin(MaiBotPlugin):
                     if ranked:
                         sent = await self._send_song(ranked[0], stream_id, silent=True)
                         self.ctx.logger.info("已按卡片歌名搜索发送: %s", ranked[0].display())
-                        return {"action": "abort" if sent else "continue"}
+                        return await self._hook_send_result(sent, stream_id, ranked[0].display())
                     self.ctx.logger.info("卡片歌名搜索无结果: %r", card.query)
                     return {"action": "continue"}
 
@@ -2871,11 +2898,8 @@ class MusicRequestPlugin(MaiBotPlugin):
             return {"action": "continue"}
 
         # 卡片解析关闭时，只认「用户自己打进来的链接」。
-        # 统一 QQ 连接器会把卡片的 jumpUrl 拼回正文
-        # （`[QQ音乐] 歌名 - 歌手 链接: <jumpUrl>`，见适配器
-        # codecs/inbound/cards.py::_build_music_card_segments），
-        # 若对整段直接 extract_urls，卡片内附链接会被当成用户输入解析，
-        # 于是关掉 auto_parse_card 也照样发歌（真机 2026-11-04 报障）。
+        # 统一 QQ 连接器会把卡片的 jumpUrl 拼回正文，直接 extract_urls 会把卡片内附
+        # 链接当成用户输入解析（真机 2026-11-04 报障），故先剥离卡片注入段。
         link_text = text
         if not self.config.music.auto_parse_card:
             link_text = strip_card_injected_text(text)
@@ -2891,9 +2915,43 @@ class MusicRequestPlugin(MaiBotPlugin):
             sent = await self._send_by_ref(ref, stream_id)
             self.ctx.logger.info("已解析音乐链接: %s %s", ref.platform, ref.song_id)
             # 只处理第一个命中的音乐链接
-            return {"action": "abort" if sent else "continue"}
+            return await self._hook_send_result(sent, stream_id, f"{ref.platform} {ref.song_id}")
 
         return {"action": "continue"}
+
+    # ---------- @HookHandler ----------
+
+    @HookHandler(
+        "chat.receive.after_process",
+        name="parse_music_link",
+        description="解析入站消息里的音乐链接与分享卡片并发送",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.NORMAL,
+        # 内部预算 20s + 取消回收缓冲，硬超时留到 25s，保证超时分支由内部接管
+        timeout_ms=AUTO_PARSE_HOOK_TIMEOUT_MS,
+        # 解析类钩子出错不应阻断聊天主流程
+        error_policy=ErrorPolicy.SKIP,
+    )
+    async def parse_music_link(self, message: Any = None, **kwargs: Any) -> Dict[str, Any]:
+        """入站解析：带 20s 总预算；超时未确认发送则放行原消息，已确认发送则拦截。"""
+        target = message if isinstance(message, dict) else kwargs.get("message")
+        if not isinstance(target, dict):
+            return {"action": "continue"}
+
+        stream_id = str(target.get("session_id") or target.get("stream_id") or "")
+        text = self._extract_text({"message": target})
+        if not stream_id or not text:
+            return {"action": "continue"}
+
+        self._remember_qq_target(stream_id, target)
+        # 登记原话：工具调用载荷里没有用户消息，参数可信度校验要靠这份缓存
+        self._inbound_text.remember(stream_id, text)
+
+        return await run_auto_parse_budget(
+            lambda: self._parse_music_link_inner(target, stream_id, text),
+            remaining=remaining_auto_parse_seconds(target),
+            logger=self.ctx.logger,
+        )
 
 
 # ================================================================ WebUI 显示层补丁

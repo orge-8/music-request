@@ -14,6 +14,59 @@
 
 ---
 
+## [1.9.0] - 2026-12-29
+
+### 行为变更（点歌与自动解析防超时、防重复送达；区间放宽至 Host 1.5 / SDK 2.24）
+
+> 说明：本版本号此前用于工作区未提交、未发布的「点歌意图闸门」草稿（2026-11-29）。
+> 因本机真机已升级 MaiBot **1.5.0**、上游已提供 deferred 工具加载与文本调用能力，经用户裁决
+> **不发布该意图闸门**（`search_and_play_music` 维持 `visibility="visible"`），1.9.0 版本号
+> 直接用于本次稳定性改动；原草稿代码与测试已完整备份存档。
+
+- **1. 全部 HTTP 客户端钉死直连（`trust_env=False`）**：
+  借鉴 `pan-ice/maibot-music` PR #13 的真机事故结论。本插件 `music_api.py`（网易云 / QQ /
+  NapCat）、`audio_cache.py`、`bilibili_api.py` 的 `httpx.AsyncClient` 原先均未显式关闭
+  `trust_env`（默认 `True` 会读取 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`）。开启系统代理的
+  机器上，国内音乐请求可能被带到境外出口导致 TLS 断开或返回加密响应。现统一 `trust_env=False`
+  （含本机/内网 NapCat 直连），并附代理环境变量存在时仍不走 `_mounts` 的离线断言。
+- **2. `search_and_play_music` 声明 `timeout_ms=180_000`**：
+  原工具未声明超时元数据，落到宿主默认 **60s** RPC 预算，多平台换源 + 文件下载上传容易被中途
+  掐断并留下「僵尸调用」。Host 1.5.0 `component_timeout.py` / `component_query.py` 实测该值直接
+  传给 `supervisor.invoke_plugin` 且无上限截断；工具描述同步补充「投递未确认时不要重发」。
+- **3. 自动解析 Hook 内部 20s 总预算 + 已发确认标记**：
+  原 Hook 只靠宿主 `timeout_ms=20000` 硬超时（触发即 `ErrorPolicy.SKIP`），无内部收尾控制。
+  现内部预算 20s，按宿主消息 `received_at`（本机接收时间，非转发时间戳）扣减排队耗时；
+  超时后先取消并限时回收在途协程（杜绝后台晚到的补发任务），再按发送确认状态决定：
+  已确认发送返回 `abort`，未确认返回 `continue`。Hook 声明硬超时放宽至 25s 容纳取消收尾。
+  逻辑位于新模块 `mr_send_guard.py`（纯逻辑，7.9KB）。
+- **4. 文件投递未确认时停止换源与降级补发（用户裁决：甲方案）**：
+  `napcat_upload_file` 遇到 `httpx` 超时或传输层异常时返回带 `delivery_unconfirmed` 的标记并置
+  实例属性（保持原二元组返回签名不变），`_send_file` 与 `_send_local` 据此不再降级补发卡片；
+  `search_and_play_music` 的「本地歌曲库优先 → VCPedia 原曲 → 多平台循环」三道兜底链、
+  `play_local_music`、`/点歌`、`/选歌` 与入站解析 Hook 全部识别该标记并立即停手，只给用户一句
+  「请先核对聊天记录，确认没收到后再重试」。明确 HTTP 状态错误或业务拒绝仍走原有换源/降级。
+- **manifest 区间按 `market` 通道规则放宽**：`host_application.max_version` `1.4.99 → 1.5.99`、
+  `sdk.max_version` `2.23.0 → 2.24.99`（`min_version` 不变）。测试环境：devkit `.venv`
+  SDK **2.24.0** + 官方 Host **1.5.0** 源码 `PluginLoader` 加载探针（`force=False`）；真机 OneKey
+  环境已核实为 Host **1.5.0** / SDK **2.24.0**，部署后的真机表现另行观察。
+- **许可证署名统一**：`LICENSE` 版权行由 `cateye` 统一为与 `_manifest.json` 一致的 `orge-8`。
+  本次改动均为自己实现或参考公开原理重写，未成段复制上游源码；LICENSE 保持 MIT 单署名合规。
+
+### 保留的非本版草稿改动
+
+- 工作区原有的 `_resolve_platform` 平台别名表去重修复（改查 `_PLATFORM_ALIASES`）、
+  `url_parser.py` 未使用导入清理与 `scripts/` 文件体积守卫均原样保留，未被回退误伤。
+
+### 测试与体积
+
+- 移除草稿专用 `tests/test_point_order_gate_v190.py`；`test_qa_boundary_v145.py` 恢复不含歌名的
+  原三条否定句触发文本；新增 `tests/test_delivery_and_parse_guard.py`（18 例，覆盖直连代理隔离、
+  180s 元数据、预算扣减/取消/已发拦截、上传超时/断连 vs HTTP/业务拒绝分类、三道兜底链停手与降级对照）。
+- `plugin.py` 体积 **154,476B < 豁免基线 163,298B**，`music_api.py` 等存量豁免文件均未超原基线，
+  新模块 `mr_send_guard.py` 与新测试均远低于 20,000B 红线（基线 JSON 未调高）。
+
+---
+
 ## [1.8.1] - 2026-11-28
 
 ### 修复（工具对 Planner 不可调用，LLM 点歌永久空转）

@@ -237,9 +237,8 @@ class MusicAudioCache:
         """建目录、扫描存量、按容量与过期做一次清理。"""
         self._storage_dir.mkdir(parents=True, exist_ok=True)
         self._client = httpx.AsyncClient(
-            headers=_DOWNLOAD_HEADERS,
-            timeout=httpx.Timeout(self._timeout),
-            follow_redirects=True,
+            headers=_DOWNLOAD_HEADERS, timeout=httpx.Timeout(self._timeout),
+            follow_redirects=True, trust_env=False,
         )
         await self.cleanup()
 

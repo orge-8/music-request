@@ -1,0 +1,10 @@
+{
+  "README.md": 55310,
+  "bilibili_api.py": 36970,
+  "music_api.py": 57215,
+  "plugin.py": 163298,
+  "tests/test_bilibili.py": 38390,
+  "tests/test_local_library.py": 24965,
+  "tests/test_music_request.py": 51800,
+  "tests/test_vcpedia_lookup.py": 31859
+}

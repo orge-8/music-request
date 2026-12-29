@@ -1,0 +1,13 @@
+#!/bin/sh
+# 提交前检查单文件体积（逻辑在 scripts/check_file_sizes.py）。
+# 安装方式：python scripts/install_hooks.py —— 会把本文件复制到 .git/hooks/pre-commit。
+root=$(git rev-parse --show-toplevel) || exit 1
+
+for py in python python3 py; do
+    if command -v "$py" >/dev/null 2>&1; then
+        exec "$py" "$root/scripts/check_file_sizes.py"
+    fi
+done
+
+echo "pre-commit: 没找到 python，跳过体积检查" >&2
+exit 0

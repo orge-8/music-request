@@ -8,3 +8,6 @@ __pycache__/
 data/
 *.db
 *.log
+
+# 本地开发助手说明（按约定只留本地，不入远端仓库）
+AGENTS.md
